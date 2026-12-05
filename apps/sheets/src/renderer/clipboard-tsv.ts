@@ -17,7 +17,23 @@ import { ISheetClipboardService } from '@univerjs/preset-sheets-core'
 
 import type { UniverRuntime } from './univer-state'
 
-type ClipboardCell = ICellData & { displayV?: string }
+type ClipboardCell = ICellData & { displayV?: string; rowSpan?: number; colSpan?: number }
+
+/** Univer restores merged anchors from the raw matrix, dropping displayV. */
+export function restoreMergedDisplay(
+  cell: ClipboardCell | null | undefined,
+  readDisplay: () => ICellData | null | undefined,
+): ClipboardCell | null | undefined {
+  if (
+    !cell ||
+    cell.displayV !== undefined ||
+    !((cell.rowSpan ?? 1) > 1 || (cell.colSpan ?? 1) > 1)
+  ) {
+    return cell
+  }
+  const value = readDisplay()?.v
+  return value === null || value === undefined ? cell : { ...cell, displayV: String(value) }
+}
 
 /// One TSV field: booleans as TRUE/FALSE, newlines normalized to \n, and
 /// CSV-style quoting when the text carries tabs/newlines/quotes.
@@ -187,7 +203,11 @@ export function installTsvClipboardFix(runtime: UniverRuntime): { dispose(): voi
       const plain = plainTextFromCells(
         rows,
         cols,
-        (row, column) => matrix.getValue(row, column) ?? null,
+        (row, column) =>
+          restoreMergedDisplay(
+            matrix.getValue(row, column) ?? null,
+            () => worksheet.getCell(row, column) ?? null,
+          ) ?? null,
       )
       return { ...content, plain }
     } catch {

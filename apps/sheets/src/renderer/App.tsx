@@ -9,6 +9,7 @@ import {
   columnLetter,
   disposeVisuals,
   ensureLazyRangeLoaded,
+  ensureSheetFileState,
   journalRangeSnapshot,
   lazyWorkbookCellReader,
   loadSnapshotIntoUniver,
@@ -6485,6 +6486,29 @@ export function App({
       {findReplaceService && (
         <FindReplacePanel
           service={findReplaceService}
+          getSelectedFindText={() => {
+            try {
+              return (
+                univerRef.current?.univerAPI
+                  .getActiveWorkbook()
+                  ?.getActiveRange()
+                  ?.getDisplayValue() ?? null
+              )
+            } catch {
+              return null
+            }
+          }}
+          prepareReplace={async (sheetIds) => {
+            const state = lazyWorkbookRef.current
+            if (!state) return true
+            for (const sheetId of sheetIds) {
+              if (!(await ensureSheetFileState(state, sheetId, lazyWorkbookRef))) {
+                setMessage(t('appProtectionNeedsIndexed'))
+                return false
+              }
+            }
+            return lazyWorkbookRef.current === state
+          }}
           getWorkbook={() =>
             univerRef.current?.univer
               .__getInjector()

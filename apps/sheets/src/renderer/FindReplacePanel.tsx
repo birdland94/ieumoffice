@@ -23,6 +23,7 @@ import {
   pushHistory,
   REPLACE_HISTORY_KEY,
 } from './find-replace-session'
+import { findPasteText } from './find-paste-text'
 
 /// Excel caps its own list around the tens of thousands; 500 keeps the DOM
 /// light while the footer still reports the real total.
@@ -51,13 +52,24 @@ function useFindReplaceState(service: IFindReplaceService): IFindReplaceState {
   }))
   useEffect(() => {
     const subscription = service.state$.subscribe((state) =>
-      setValue({
+      setValue((previous) => ({
         ...state,
+        // Univer omits replaceString from subsequent state$ snapshots.
+        replaceString: state.replaceString ?? previous.replaceString ?? '',
         revealed: service.revealed,
         replaceRevealed: service.replaceRevealed,
-      }),
+      })),
     )
-    return () => subscription.unsubscribe()
+    const updates = service.stateUpdates$.subscribe((change) => {
+      const replaceString = change.replaceString
+      if (replaceString !== undefined) {
+        setValue((previous) => ({ ...previous, replaceString }))
+      }
+    })
+    return () => {
+      subscription.unsubscribe()
+      updates.unsubscribe()
+    }
   }, [service])
   return value
 }
@@ -75,6 +87,8 @@ export function FindReplacePanel({
   onJumpTo,
   onClose,
   registerContainer,
+  prepareReplace,
+  getSelectedFindText,
 }: {
   readonly service: IFindReplaceService
   readonly getWorkbook: () => Workbook | null
@@ -86,6 +100,8 @@ export function FindReplacePanel({
    * controller closes the session on the first keystroke.
    */
   readonly registerContainer: (element: HTMLElement) => () => void
+  readonly prepareReplace: (sheetIds: readonly string[]) => Promise<boolean>
+  readonly getSelectedFindText: () => string | null
 }): React.JSX.Element | null {
   const { t } = useI18n()
   const state = useFindReplaceState(service)
@@ -101,11 +117,18 @@ export function FindReplacePanel({
     loadHistory(globalThis.localStorage, REPLACE_HISTORY_KEY),
   )
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null)
+  const [preparingReplace, setPreparingReplace] = useState(false)
 
   const findInputRef = useRef<HTMLInputElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const composingRef = useRef(false)
   const liveSearchTimer = useRef<number | null>(null)
+  const preparingRef = useRef(false)
+  const stateRef = useRef(state)
+  stateRef.current = state
+  const currentMatchRef = useRef(currentMatch)
+  currentMatchRef.current = currentMatch
+  const selectSeedRef = useRef<string | null>(null)
 
   const revealed = state.revealed
   const replaceTab = state.replaceRevealed
@@ -132,6 +155,7 @@ export function FindReplacePanel({
   // fire into a closed session.
   useEffect(() => {
     if (!revealed) {
+      selectSeedRef.current = null
       if (liveSearchTimer.current !== null) window.clearTimeout(liveSearchTimer.current)
       liveSearchTimer.current = null
       setShowResults(false)
@@ -160,6 +184,38 @@ export function FindReplacePanel({
       if (!composingRef.current) service.changeFindString(value)
     }, 400)
   }
+
+  const pasteMergedCell = (
+    event: React.ClipboardEvent<HTMLInputElement>,
+    change: (value: string) => void,
+  ): void => {
+    const text = event.clipboardData.getData('text/plain')
+    const cleaned = findPasteText(text, event.clipboardData.getData('text/html'))
+    if (cleaned === text) return
+    event.preventDefault()
+    const input = event.currentTarget
+    const start = input.selectionStart ?? input.value.length
+    const end = input.selectionEnd ?? start
+    change(input.value.slice(0, start) + cleaned + input.value.slice(end))
+  }
+
+  // Seed a newly opened session only; switching tabs must keep typed text.
+  useEffect(() => {
+    if (!revealed) return
+    const selected = getSelectedFindText()
+    if (!selected || /[\r\n]/.test(selected)) return
+    selectSeedRef.current = selected
+    onQueryChange(selected)
+    // Selection is captured once when this session opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revealed])
+
+  useEffect(() => {
+    if (selectSeedRef.current === null || selectSeedRef.current !== state.inputtingFindString)
+      return
+    selectSeedRef.current = null
+    findInputRef.current?.select()
+  }, [state.inputtingFindString])
 
   const showFindTab = (): void => {
     cancelLiveSearch()
@@ -217,16 +273,60 @@ export function FindReplacePanel({
   /// while the Find what box differs from the searched string (the
   /// replace-autosearch shim searches it within 300ms); this guard covers
   /// the moment between an edit and the re-render.
-  const onReplace = (): void => {
-    if (hasUncommittedQuery(state)) return
-    rememberQueries()
-    void service.replace()
-  }
-
-  const onReplaceAll = (): void => {
-    if (hasUncommittedQuery(state)) return
-    rememberQueries()
-    void service.replaceAll().then(setReplaceReport)
+  const runReplace = async (all: boolean): Promise<void> => {
+    if (preparingRef.current || hasUncommittedQuery(state)) return
+    const workbook = getWorkbook()
+    if (!workbook) return
+    const query = state.inputtingFindString
+    const replacement = state.replaceString ?? ''
+    const matches = all ? getSessionMatches(service) : currentMatch ? [currentMatch] : []
+    const sheetIds = [
+      ...new Set(
+        matches.flatMap((match) => {
+          const cell = match as { unitId?: string; range?: { subUnitId?: string } }
+          return cell.unitId === workbook.getUnitId() && cell.range?.subUnitId
+            ? [cell.range.subUnitId]
+            : []
+        }),
+      ),
+    ]
+    if (sheetIds.length === 0) return
+    preparingRef.current = true
+    setPreparingReplace(true)
+    try {
+      if (!(await prepareReplace(sheetIds))) return
+      const latest = stateRef.current
+      if (
+        getWorkbook() !== workbook ||
+        !service.revealed ||
+        !service.replaceRevealed ||
+        latest.inputtingFindString !== query ||
+        latest.findString !== query ||
+        (latest.replaceString ?? '') !== replacement ||
+        latest.findScope !== state.findScope ||
+        latest.findBy !== state.findBy ||
+        latest.findDirection !== state.findDirection ||
+        latest.caseSensitive !== state.caseSensitive ||
+        latest.matchesTheWholeCell !== state.matchesTheWholeCell ||
+        (all &&
+          getSessionMatches(service).some((match) => {
+            const cell = match as { unitId?: string; range?: { subUnitId?: string } }
+            return (
+              cell.unitId !== workbook.getUnitId() ||
+              !cell.range?.subUnitId ||
+              !sheetIds.includes(cell.range.subUnitId)
+            )
+          })) ||
+        (!all && currentMatchRef.current !== currentMatch)
+      )
+        return
+      rememberQueries()
+      if (all) setReplaceReport(await service.replaceAll())
+      else await service.replace()
+    } finally {
+      preparingRef.current = false
+      setPreparingReplace(false)
+    }
   }
 
   const onHeaderPointerDown = (event: React.PointerEvent<HTMLElement>): void => {
@@ -273,8 +373,11 @@ export function FindReplacePanel({
   const findDisabled = state.inputtingFindString.trim() === ''
   const queryPending = hasUncommittedQuery(state)
   const replaceDisabled =
-    queryPending || state.matchesCount === 0 || currentMatch?.replaceable !== true
-  const replaceAllDisabled = queryPending || replaceables.length === 0
+    preparingReplace ||
+    queryPending ||
+    state.matchesCount === 0 ||
+    currentMatch?.replaceable !== true
+  const replaceAllDisabled = preparingReplace || queryPending || replaceables.length === 0
   const matchesLabel =
     state.matchesCount > 0
       ? t('dlgFrMatches', {
@@ -326,52 +429,88 @@ export function FindReplacePanel({
         </button>
       </div>
       <div className="fr-grid">
-        <label>
-          {t('dlgFrFindWhat')}
-          <input
-            ref={findInputRef}
-            list="fr-find-history"
-            value={state.inputtingFindString}
-            onChange={(event) => onQueryChange(event.target.value)}
-            onCompositionStart={() => {
-              composingRef.current = true
-            }}
-            onCompositionEnd={(event) => {
-              composingRef.current = false
-              onQueryChange((event.target as HTMLInputElement).value)
-            }}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') findStep(event.shiftKey ? 'previous' : 'next')
-            }}
-          />
-        </label>
-        <datalist id="fr-find-history">
-          {findHistory.map((entry) => (
-            <option key={entry} value={entry} />
-          ))}
-        </datalist>
+        <div className="fr-field">
+          <label htmlFor="fr-find-input">{t('dlgFrFindWhat')}</label>
+          <div className="fr-field-input">
+            <input
+              id="fr-find-input"
+              ref={findInputRef}
+              autoComplete="off"
+              value={state.inputtingFindString}
+              onChange={(event) => onQueryChange(event.target.value)}
+              onPaste={(event) => pasteMergedCell(event, onQueryChange)}
+              onCompositionStart={() => {
+                composingRef.current = true
+              }}
+              onCompositionEnd={(event) => {
+                composingRef.current = false
+                onQueryChange((event.target as HTMLInputElement).value)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') findStep(event.shiftKey ? 'previous' : 'next')
+              }}
+            />
+            {findHistory.length > 0 && (
+              <select
+                aria-label={`${t('dlgFrFindWhat')} · ${t('dlgFnCatRecent')}`}
+                value=""
+                onChange={(event) => onQueryChange(event.target.value)}
+              >
+                <option value="" disabled>
+                  {' '}
+                </option>
+                {findHistory.map((entry) => (
+                  <option key={entry} value={entry}>
+                    {entry}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        </div>
         {replaceTab && (
-          <>
-            <label>
-              {t('dlgFrReplaceWith')}
+          <div className="fr-field">
+            <label htmlFor="fr-replace-input">{t('dlgFrReplaceWith')}</label>
+            <div className="fr-field-input">
               <input
-                list="fr-replace-history"
+                id="fr-replace-input"
+                autoComplete="off"
                 value={state.replaceString ?? ''}
                 onChange={(event) => {
                   setReplaceReport(null)
                   service.changeReplaceString(event.target.value)
                 }}
+                onPaste={(event) =>
+                  pasteMergedCell(event, (value) => {
+                    setReplaceReport(null)
+                    service.changeReplaceString(value)
+                  })
+                }
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') findStep(event.shiftKey ? 'previous' : 'next')
                 }}
               />
-            </label>
-            <datalist id="fr-replace-history">
-              {replaceHistory.map((entry) => (
-                <option key={entry} value={entry} />
-              ))}
-            </datalist>
-          </>
+              {replaceHistory.length > 0 && (
+                <select
+                  aria-label={`${t('dlgFrReplaceWith')} · ${t('dlgFnCatRecent')}`}
+                  value=""
+                  onChange={(event) => {
+                    setReplaceReport(null)
+                    service.changeReplaceString(event.target.value)
+                  }}
+                >
+                  <option value="" disabled>
+                    {' '}
+                  </option>
+                  {replaceHistory.map((entry) => (
+                    <option key={entry} value={entry}>
+                      {entry}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
         )}
         <div className="fr-options">
           <label>
@@ -446,10 +585,14 @@ export function FindReplacePanel({
         </button>
         {replaceTab && (
           <>
-            <button type="button" disabled={replaceDisabled} onClick={onReplace}>
+            <button type="button" disabled={replaceDisabled} onClick={() => void runReplace(false)}>
               {t('dlgFrReplace')}
             </button>
-            <button type="button" disabled={replaceAllDisabled} onClick={onReplaceAll}>
+            <button
+              type="button"
+              disabled={replaceAllDisabled}
+              onClick={() => void runReplace(true)}
+            >
               {t('dlgFrReplaceAll')}
             </button>
           </>

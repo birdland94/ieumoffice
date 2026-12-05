@@ -6102,13 +6102,26 @@ textarea:focus {
   gap: 10px;
 }
 
-.find-replace-panel .fr-grid > label {
+.find-replace-panel .fr-field {
   display: grid;
   grid-template-columns: 90px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   color: var(--text-muted);
   font-size: 12px;
+}
+
+.find-replace-panel .fr-field-input {
+  display: flex;
+  min-width: 0;
+}
+
+.find-replace-panel .fr-field-input select {
+  width: 26px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
 }
 
 .find-replace-panel .fr-grid input:not([type='checkbox']),

@@ -5,6 +5,7 @@ import {
   clipboardField,
   generateWithCapturedMatrix,
   plainTextFromCells,
+  restoreMergedDisplay,
 } from '../src/renderer/clipboard-tsv'
 
 describe('clipboard TSV serialization', () => {
@@ -21,6 +22,23 @@ describe('clipboard TSV serialization', () => {
 
   it('prefers the formatted display text', () => {
     expect(clipboardField({ v: 44614, displayV: '2/22/2022' })).toBe('2/22/2022')
+  })
+
+  it('restores the displayed value lost from a merged cell anchor', () => {
+    const cell = { v: 46316, rowSpan: 1, colSpan: 3 }
+    const restored = restoreMergedDisplay(cell, () => ({ v: '2026년 10월 21일' }))
+    expect(clipboardField(restored)).toBe('2026년 10월 21일')
+    expect(cell).not.toHaveProperty('displayV')
+  })
+
+  it('does not reread ordinary cells or merged cells with an existing display value', () => {
+    const read = () => {
+      throw new Error('unexpected read')
+    }
+    expect(clipboardField(restoreMergedDisplay({ v: 46316 }, read))).toBe('46316')
+    expect(
+      clipboardField(restoreMergedDisplay({ v: 46316, colSpan: 2, displayV: 'date' }, read)),
+    ).toBe('date')
   })
 
   it('quotes fields with embedded newlines and normalizes \\r to \\n', () => {
